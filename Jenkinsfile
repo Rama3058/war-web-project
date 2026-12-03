@@ -1,102 +1,224 @@
+
 pipeline {
     agent any
 
-    environment {
-        TOMCAT_SERVER = "43.204.112.166"
-        TOMCAT_USER = "ubuntu"
-        NEXUS_URL = "3.109.203.221:8081"
-        NEXUS_REPOSITORY = "maven-releases"
-        NEXUS_CREDENTIAL_ID = "nexus_creds"
-        SSH_KEY_PATH = "/var/lib/jenkins/.ssh/jenkins_key"
-        SONAR_HOST_URL = "http://13.233.68.209:9000"
-        SONAR_CREDENTIAL_ID = "sonar_creds"  // Replace with your SonarQube credential ID
+    // Check GitHub for changes approximately every 2 minutes
+    // triggers {
+    //     pollSCM('H/2 * * * *')
+    // }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
     }
 
-    tools {
-        maven "maven"
+    environment {
+        NEXUS_URL = 'http://localhost:8081/repository/maven-releases'
+        NEXUS_WAR = 'koddas/web/war/wwp/1.0.0/wwp-1.0.0.war'
+
+        TOMCAT_URL = 'http://localhost:8082'
+        TOMCAT_CONTEXT = '/wwp'
+
+        WAR_FILE = 'wwp-1.0.0.war'
+        SONAR_PROJECT = 'wwp'
     }
 
     stages {
-                stage('Build WAR') {
+
+        // 1. Checkout source code
+        stage('Checkout') {
             steps {
-                sh 'mvn clean package -DskipTests'
-                archiveArtifacts artifacts: '**/target/*.war'
-            }
-        }
-stage('SonarQube Analysis') {
-            steps {
-                withSonarQubeEnv('SonarQube Server') {
-                    withCredentials([string(credentialsId: env.SONAR_CREDENTIAL_ID, variable: 'SONAR_TOKEN')]) {
-                        sh """
-                            mvn sonar:sonar \
-                                -Dsonar.projectKey=wwp \
-                                -Dsonar.host.url=${env.SONAR_HOST_URL} \
-                                -Dsonar.login=${SONAR_TOKEN} \
-                                -Dsonar.java.binaries=target/classes
-                        """
-                    }
-                }
-            }
-}
-       stage('Extract Version') {
-            steps {
-                script {
-                    env.ART_VERSION = sh(script: "mvn help:evaluate -Dexpression=project.version -q -DforceStdout", returnStdout: true).trim()
-                }
+                echo 'Checking out source code from GitHub'
+                checkout scm
             }
         }
 
-        stage('Publish to Nexus') {
+        // 2. Clean previous build
+        stage('Maven Clean') {
             steps {
-                script {
-                    def warFile = sh(script: 'find target -name "*.war" -print -quit', returnStdout: true).trim()
-                    nexusArtifactUploader(
-                        nexusVersion: "nexus3",
-                        protocol: "http",
-                        nexusUrl: "${NEXUS_URL}",
-                        groupId: "koddas.web.war",
-                        artifactId: "wwp",
-                        version: "${ART_VERSION}",
-                        repository: "${NEXUS_REPOSITORY}",
-                        credentialsId: "${NEXUS_CREDENTIAL_ID}",
-                        artifacts: [[artifactId: "wwp", file: warFile, type: "war"]]
+                echo 'Cleaning previous build files'
+                bat 'mvn clean'
+            }
+        }
+
+        // 3. Compile Java code
+        stage('Compile') {
+            steps {
+                echo 'Compiling Java source code'
+                bat 'mvn compile'
+            }
+        }
+
+        // 4. Execute unit tests
+        stage('Unit Tests') {
+            steps {
+                echo 'Running unit tests'
+                bat 'mvn test'
+            }
+            post {
+                always {
+                    junit(
+                        allowEmptyResults: true,
+                        testResults: '**/surefire-reports/TEST-*.xml'
                     )
                 }
             }
         }
 
-        stage('Deploy to Tomcat') {
+        // 5. Package WAR file
+        stage('Package WAR') {
             steps {
+                echo 'Packaging application into WAR file'
+                bat 'mvn package -DskipTests'
+
                 script {
-                    def warFile = sh(script: 'find target -name "*.war" -print -quit', returnStdout: true).trim()
-                    sh """
-                        scp -i ${SSH_KEY_PATH} -o StrictHostKeyChecking=no ${warFile} ${TOMCAT_USER}@${TOMCAT_SERVER}:/tmp/
-                        ssh -i ${SSH_KEY_PATH} -o StrictHostKeyChecking=no ${TOMCAT_USER}@${TOMCAT_SERVER} '
-                            sudo mv /tmp/*.war /opt/tomcat/webapps/ && sudo systemctl restart tomcat'
-                    """
+                    if (!fileExists('target/wwp-1.0.0.war')) {
+                        error 'WAR file was not generated!'
+                    }
                 }
             }
         }
 
-        stage('Display URLs') {
+        // 6. SonarQube code analysis
+        stage('SonarQube Analysis') {
             steps {
-                script {
-                    def appUrl = "http://${TOMCAT_SERVER}:8080/wwp-${ART_VERSION}"
-                    def nexusUrl = "http://${NEXUS_URL}/repository/${NEXUS_REPOSITORY}/koddas/web/war/wwp/${ART_VERSION}/wwp-${ART_VERSION}.war"
-                    
-                    echo "🌐 Application URL: ${appUrl}"
-                    echo "📦 Nexus Artifact URL: ${nexusUrl}"
+                echo 'Starting SonarQube code analysis'
+
+                // Must match the configured installation name:
+                // SonarQube-Server
+                withSonarQubeEnv('SonarQube-Server') {
+                    bat '''
+                        mvn org.sonarsource.scanner.maven:sonar-maven-plugin:5.8.0.7211:sonar
+
+                        if errorlevel 1 exit /b 1
+                    '''
                 }
+            }
+        }
+
+        // 7. Wait for SonarQube Quality Gate
+        // stage('Quality Gate') {
+        //     steps {
+        //         echo 'Waiting for SonarQube Quality Gate result'
+
+        //         timeout(time: 5, unit: 'MINUTES') {
+        //             script {
+        //                 def qualityGate = waitForQualityGate(
+        //                     abortPipeline: false
+        //                 )
+
+        //                 echo "Quality Gate Status: ${qualityGate.status}"
+        //             }
+        //         }
+        //     }
+        // }
+
+        // 8. Upload WAR to Nexus
+        stage('Upload to Nexus') {
+            steps {
+                echo 'Uploading WAR file to Nexus Repository'
+
+                bat '''
+                    mvn deploy -DskipTests
+
+                    if errorlevel 1 exit /b 1
+                '''
+            }
+        }
+
+        // 9. Archive WAR in Jenkins
+        stage('Archive WAR') {
+            steps {
+                echo 'Archiving WAR file in Jenkins'
+
+                archiveArtifacts(
+                    artifacts: 'target/wwp-1.0.0.war',
+                    fingerprint: true
+                )
+            }
+        }
+
+        // 10. Download WAR from Nexus
+        stage('Download from Nexus') {
+            steps {
+                echo 'Downloading WAR file from Nexus'
+
+                bat '''
+                    if not exist deployment mkdir deployment
+
+                    curl.exe --fail --location --silent --show-error ^
+                      --output deployment\\wwp-1.0.0.war ^
+                      "%NEXUS_URL%/%NEXUS_WAR%"
+
+                    if errorlevel 1 (
+                        echo ERROR: Nexus download failed.
+                        exit /b 1
+                    )
+
+                    if not exist deployment\\wwp-1.0.0.war (
+                        echo ERROR: WAR file not found.
+                        exit /b 1
+                    )
+
+                    echo WAR downloaded successfully from Nexus.
+                '''
+            }
+        }
+
+        // 11. Deploy WAR to Tomcat
+        stage('Deploy to Tomcat') {
+            steps {
+                echo 'Deploying WAR file to Tomcat'
+
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'tomcat-credentials',
+                        usernameVariable: 'TOMCAT_USR',
+                        passwordVariable: 'TOMCAT_PSW'
+                    )
+                ]) {
+                    bat '''
+                        curl.exe --fail --silent --show-error ^
+                          --user "%TOMCAT_USR%:%TOMCAT_PSW%" ^
+                          --upload-file "deployment\\wwp-1.0.0.war" ^
+                          "%TOMCAT_URL%/manager/text/deploy?path=%TOMCAT_CONTEXT%&update=true"
+
+                        if errorlevel 1 (
+                            echo ERROR: Tomcat deployment failed.
+                            exit /b 1
+                        )
+
+                        echo Tomcat deployment successful.
+                    '''
+                }
+            }
+        }
+
+        // 12. Application health check
+        stage('Health Check') {
+            steps {
+                echo 'Checking deployed application'
+
+                bat '''
+                    powershell -NoProfile -Command "$url='http://localhost:8082/wwp/'; for ($i=1; $i -le 10; $i++) { try { $r=Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 10; if ($r.StatusCode -eq 200) { Write-Host 'Application is healthy. HTTP 200'; exit 0 } } catch { Write-Host ('Attempt ' + $i + ' failed') }; Start-Sleep -Seconds 5 }; Write-Host 'Health check failed'; exit 1"
+                '''
             }
         }
     }
 
     post {
         success {
-            echo '✅ Pipeline completed successfully!'
+            echo 'SUCCESS: Complete CI/CD Pipeline executed successfully.'
+            echo 'Application URL: http://localhost:8082/wwp/'
         }
+
         failure {
-            echo '❌ Pipeline failed. Check the logs for errors.'
+            echo 'ERROR: Pipeline failed. Check the failed stage in Console Output.'
+        }
+
+        always {
+            echo 'Pipeline execution completed.'
         }
     }
 }
